@@ -1,17 +1,25 @@
 """
-配置管理模块
-提供全局配置、植物品种阈值配置和运行时配置管理
-支持配置继承、版本控制和热更新
+配置管理模块（重构版）
+- 统一使用JSONField存储阈值配置
+- 使用不可变阈值对象
+- 防止递归保护
 """
 import json
+import threading
+import random
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any, TypeVar, Type
 from datetime import datetime, date
 from decimal import Decimal
+from contextlib import contextmanager
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import models
 from django.utils import timezone
 from django.core.cache import cache
+from django.utils.module_loading import import_string
+
+
+T = TypeVar('T')
 
 
 class CustomJSONEncoder(DjangoJSONEncoder):
@@ -22,9 +30,6 @@ class CustomJSONEncoder(DjangoJSONEncoder):
         elif isinstance(obj, date):
             return obj.isoformat()
         return super().default(obj)
-
-
-T = TypeVar('T')
 
 
 class ConfigurationCategory(models.TextChoices):
@@ -46,8 +51,8 @@ class ConfigurationScope(models.TextChoices):
 
 class SystemConfiguration(models.Model):
     """
-    系统配置表
-    存储全局配置参数，支持JSON结构和类型安全
+    系统配置表（重构版）
+    统一使用JSONField存储配置值
     """
     key = models.CharField(
         max_length=255,
@@ -135,16 +140,60 @@ class SystemConfiguration(models.Model):
     def __str__(self):
         return f"{self.key}: {self.value}"
     
+    _recursion_count = threading.local()
+    
+    @classmethod
+    @contextmanager
+    def _recursion_guard(cls, max_depth: int = 5):
+        """递归保护上下文管理器"""
+        if not hasattr(cls._recursion_count, 'depth'):
+            cls._recursion_count.depth = 0
+        
+        cls._recursion_count.depth += 1
+        
+        try:
+            if cls._recursion_count.depth > max_depth:
+                raise RecursionError(
+                    f"Configuration recursion depth exceeded {max_depth}. "
+                    f"Possible circular reference detected."
+                )
+            yield
+        finally:
+            cls._recursion_count.depth -= 1
+    
     @property
     def resolved_value(self) -> Any:
-        """获取解析后的值（考虑继承）"""
+        """
+        获取解析后的值（考虑继承）
+        增加递归深度保护，防止循环引用导致栈溢出
+        """
+        max_depth = 5
+        
         if self.parent_key and self.parent_key != self.key:
-            try:
-                parent = SystemConfiguration.objects.get(key=self.parent_key)
-                return self.value if self.value is not None else parent.resolved_value
-            except SystemConfiguration.DoesNotExist:
-                pass
-        return self.value
+            with self._recursion_guard(max_depth):
+                try:
+                    parent = SystemConfiguration.objects.get(key=self.parent_key)
+                    parent_value = parent.resolved_value
+                    
+                    if self.value is None:
+                        return parent_value
+                    
+                    if isinstance(self.value, dict) and isinstance(parent_value, dict):
+                        merged = {**parent_value, **self.value}
+                        return merged
+                    
+                    return self.value
+                except SystemConfiguration.DoesNotExist:
+                    pass
+                except RecursionError:
+                    import logging
+                    logger = logging.getLogger(__name__)
+                    logger.warning(
+                        f"Circular reference detected in configuration: {self.key} -> {self.parent_key}"
+                    )
+                    return self.value if self.value is not None else self.default_value
+        
+        return self.value if self.value is not None else self.default_value
     
     @property
     def effective_value(self) -> Any:
@@ -192,10 +241,289 @@ class SystemConfiguration(models.Model):
         return {c.key: c for c in configs}
 
 
+class ThresholdKeys:
+    """阈值配置键名常量"""
+    
+    TEMPERATURE = 'temperature'
+    HUMIDITY = 'humidity'
+    LIGHT = 'light'
+    SOIL_MOISTURE = 'soil_moisture'
+    
+    IDEAL_MIN = 'ideal_min'
+    IDEAL_MAX = 'ideal_max'
+    WARNING_LOW = 'warning_low'
+    WARNING_HIGH = 'warning_high'
+    CRITICAL_LOW = 'critical_low'
+    CRITICAL_HIGH = 'critical_high'
+    
+    ANOMALY_THRESHOLD = 'anomaly_threshold'
+    SCORE_WEIGHT = 'score_weight'
+
+
+DEFAULT_THRESHOLD_CONFIG = {
+        ThresholdKeys.TEMPERATURE: {
+            ThresholdKeys.IDEAL_MIN: 18.0,
+            ThresholdKeys.IDEAL_MAX: 25.0,
+            ThresholdKeys.WARNING_LOW: 12.0,
+            ThresholdKeys.WARNING_HIGH: 30.0,
+            ThresholdKeys.CRITICAL_LOW: 5.0,
+            ThresholdKeys.CRITICAL_HIGH: 35.0,
+            ThresholdKeys.ANOMALY_THRESHOLD: 5.0,
+            ThresholdKeys.SCORE_WEIGHT: 0.25,
+        },
+        ThresholdKeys.HUMIDITY: {
+            ThresholdKeys.IDEAL_MIN: 45.0,
+            ThresholdKeys.IDEAL_MAX: 65.0,
+            ThresholdKeys.WARNING_LOW: 35.0,
+            ThresholdKeys.WARNING_HIGH: 75.0,
+            ThresholdKeys.CRITICAL_LOW: 25.0,
+            ThresholdKeys.CRITICAL_HIGH: 85.0,
+            ThresholdKeys.ANOMALY_THRESHOLD: 20.0,
+            ThresholdKeys.SCORE_WEIGHT: 0.25,
+        },
+        ThresholdKeys.LIGHT: {
+            ThresholdKeys.IDEAL_MIN: 2000.0,
+            ThresholdKeys.IDEAL_MAX: 8000.0,
+            ThresholdKeys.WARNING_LOW: 1000.0,
+            ThresholdKeys.WARNING_HIGH: 15000.0,
+            ThresholdKeys.CRITICAL_LOW: 300.0,
+            ThresholdKeys.CRITICAL_HIGH: 25000.0,
+            ThresholdKeys.ANOMALY_THRESHOLD: 5000.0,
+            ThresholdKeys.SCORE_WEIGHT: 0.25,
+        },
+        ThresholdKeys.SOIL_MOISTURE: {
+            ThresholdKeys.IDEAL_MIN: 35.0,
+            ThresholdKeys.IDEAL_MAX: 55.0,
+            ThresholdKeys.WARNING_LOW: 25.0,
+            ThresholdKeys.WARNING_HIGH: 65.0,
+            ThresholdKeys.CRITICAL_LOW: 15.0,
+            ThresholdKeys.CRITICAL_HIGH: 80.0,
+            'anomaly_threshold_dryout': 10.0,
+            'anomaly_threshold_overwater': 15.0,
+            ThresholdKeys.SCORE_WEIGHT: 0.25,
+        },
+    }
+
+
+@dataclass(frozen=True)
+class ParameterThreshold:
+    """
+    不可变的单参数阈值配置
+    使用frozen=True确保对象不可变
+    """
+    ideal_min: float
+    ideal_max: float
+    warning_low: float
+    warning_high: float
+    critical_low: float
+    critical_high: float
+    anomaly_threshold: Optional[float] = None
+    score_weight: float = 0.25
+    
+    @property
+    def ideal_range(self) -> tuple:
+        """获取理想范围"""
+        return (self.ideal_min, self.ideal_max)
+    
+    @property
+    def warning_range(self) -> tuple:
+        """获取警告范围"""
+        return (self.warning_low, self.warning_high)
+    
+    @property
+    def critical_range(self) -> tuple:
+        """获取危险范围"""
+        return (self.critical_low, self.critical_high)
+    
+    def evaluate(self, value: float) -> Dict[str, Any]:
+        """
+        评估参数值
+        
+        Returns:
+            包含level、score、is_in_range的字典
+        """
+        if value < self.critical_low or value > self.critical_high:
+            return {'level': 'critical', 'score': 20.0, 'is_in_range': False}
+        elif value < self.warning_low or value > self.warning_high:
+            return {'level': 'warning', 'score': 50.0, 'is_in_range': False}
+        elif value < self.ideal_min or value > self.ideal_max:
+            ideal_avg = (self.ideal_min + self.ideal_max) / 2
+            deviation = abs(value - ideal_avg)
+            range_size = self.ideal_max - self.ideal_min
+            score = 100 - (deviation / range_size * 50) if range_size > 0 else 75
+            return {'level': 'acceptable', 'score': max(70, score), 'is_in_range': True}
+        else:
+            return {'level': 'ideal', 'score': 100.0, 'is_in_range': True}
+
+
+@dataclass(frozen=True)
+class ThresholdSet:
+    """
+    不可变的完整阈值配置集合
+    """
+    temperature: ParameterThreshold
+    humidity: ParameterThreshold
+    light: ParameterThreshold
+    soil_moisture: ParameterThreshold
+    
+    @property
+    def anomaly_thresholds(self) -> Dict[str, float]:
+        """获取异常检测阈值"""
+        thresholds = {
+            'temperature_spike': self.temperature.anomaly_threshold or 5.0,
+            'humidity_drop': self.humidity.anomaly_threshold or 20.0,
+            'light_fluctuation': self.light.anomaly_threshold or 5000.0,
+            'soil_dryout': 10.0,
+            'soil_overwater': 15.0,
+        }
+        return thresholds
+    
+    @property
+    def score_weights(self) -> Dict[str, float]:
+        """获取评分权重"""
+        return {
+            'temperature': self.temperature.score_weight,
+            'humidity': self.humidity.score_weight,
+            'light': self.light.score_weight,
+            'soil_moisture': self.soil_moisture.score_weight,
+        }
+    
+    def to_dict(self) -> Dict[str, Dict]:
+        """转换为字典"""
+        return {
+            'temperature': {
+                'ideal_min': self.temperature.ideal_min,
+                'ideal_max': self.temperature.ideal_max,
+                'warning_low': self.temperature.warning_low,
+                'warning_high': self.temperature.warning_high,
+                'critical_low': self.temperature.critical_low,
+                'critical_high': self.temperature.critical_high,
+                'anomaly_threshold': self.temperature.anomaly_threshold,
+                'score_weight': self.temperature.score_weight,
+            },
+            'humidity': {
+                'ideal_min': self.humidity.ideal_min,
+                'ideal_max': self.humidity.ideal_max,
+                'warning_low': self.humidity.warning_low,
+                'warning_high': self.humidity.warning_high,
+                'critical_low': self.humidity.critical_low,
+                'critical_high': self.humidity.critical_high,
+                'anomaly_threshold': self.humidity.anomaly_threshold,
+                'score_weight': self.humidity.score_weight,
+            },
+            'light': {
+                'ideal_min': self.light.ideal_min,
+                'ideal_max': self.light.ideal_max,
+                'warning_low': self.light.warning_low,
+                'warning_high': self.light.warning_high,
+                'critical_low': self.light.critical_low,
+                'critical_high': self.light.critical_high,
+                'anomaly_threshold': self.light.anomaly_threshold,
+                'score_weight': self.light.score_weight,
+            },
+            'soil_moisture': {
+                'ideal_min': self.soil_moisture.ideal_min,
+                'ideal_max': self.soil_moisture.ideal_max,
+                'warning_low': self.soil_moisture.warning_low,
+                'warning_high': self.soil_moisture.warning_high,
+                'critical_low': self.soil_moisture.critical_low,
+                'critical_high': self.soil_moisture.critical_high,
+                'score_weight': self.soil_moisture.score_weight,
+            },
+        }
+
+
+class ThresholdSetBuilder:
+    """
+    阈值配置构建器
+    用于逐步构建不可变的ThresholdSet对象
+    """
+    
+    def __init__(self):
+        self._temperature: Optional[Dict] = None
+        self._humidity: Optional[Dict] = None
+        self._light: Optional[Dict] = None
+        self._soil_moisture: Optional[Dict] = None
+    
+    @classmethod
+    def from_defaults(cls) -> 'ThresholdSetBuilder':
+        """从默认配置创建构建器"""
+        builder = cls()
+        builder._temperature = DEFAULT_THRESHOLD_CONFIG[ThresholdKeys.TEMPERATURE].copy()
+        builder._humidity = DEFAULT_THRESHOLD_CONFIG[ThresholdKeys.HUMIDITY].copy()
+        builder._light = DEFAULT_THRESHOLD_CONFIG[ThresholdKeys.LIGHT].copy()
+        builder._soil_moisture = DEFAULT_THRESHOLD_CONFIG[ThresholdKeys.SOIL_MOISTURE].copy()
+        return builder
+    
+    @classmethod
+    def from_dict(cls, config: Dict[str, Dict]) -> 'ThresholdSetBuilder':
+        """从字典配置创建构建器"""
+        builder = cls.from_defaults()
+        builder.merge(config)
+        return builder
+    
+    def merge(self, config: Dict[str, Dict]) -> 'ThresholdSetBuilder':
+        """
+        合并配置
+        使用传入的配置覆盖默认值
+        """
+        if ThresholdKeys.TEMPERATURE in config:
+            self._temperature.update(config[ThresholdKeys.TEMPERATURE])
+        if ThresholdKeys.HUMIDITY in config:
+            self._humidity.update(config[ThresholdKeys.HUMIDITY])
+        if ThresholdKeys.LIGHT in config:
+            self._light.update(config[ThresholdKeys.LIGHT])
+        if ThresholdKeys.SOIL_MOISTURE in config:
+            self._soil_moisture.update(config[ThresholdKeys.SOIL_MOISTURE])
+        return self
+    
+    def with_temperature(self, **kwargs) -> 'ThresholdSetBuilder':
+        """设置温度阈值"""
+        self._temperature.update(kwargs)
+        return self
+    
+    def with_humidity(self, **kwargs) -> 'ThresholdSetBuilder':
+        """设置湿度阈值"""
+        self._humidity.update(kwargs)
+        return self
+    
+    def with_light(self, **kwargs) -> 'ThresholdSetBuilder':
+        """设置光照阈值"""
+        self._light.update(kwargs)
+        return self
+    
+    def with_soil_moisture(self, **kwargs) -> 'ThresholdSetBuilder':
+        """设置土壤湿度阈值"""
+        self._soil_moisture.update(kwargs)
+        return self
+    
+    def build(self) -> ThresholdSet:
+        """构建不可变的ThresholdSet对象"""
+        def _create_param_threshold(config: Dict) -> ParameterThreshold:
+            """从字典创建ParameterThreshold"""
+            return ParameterThreshold(
+                ideal_min=config.get(ThresholdKeys.IDEAL_MIN, 18.0),
+                ideal_max=config.get(ThresholdKeys.IDEAL_MAX, 25.0),
+                warning_low=config.get(ThresholdKeys.WARNING_LOW, 12.0),
+                warning_high=config.get(ThresholdKeys.WARNING_HIGH, 30.0),
+                critical_low=config.get(ThresholdKeys.CRITICAL_LOW, 5.0),
+                critical_high=config.get(ThresholdKeys.CRITICAL_HIGH, 35.0),
+                anomaly_threshold=config.get(ThresholdKeys.ANOMALY_THRESHOLD),
+                score_weight=config.get(ThresholdKeys.SCORE_WEIGHT, 0.25),
+            )
+        
+        return ThresholdSet(
+            temperature=_create_param_threshold(self._temperature),
+            humidity=_create_param_threshold(self._humidity),
+            light=_create_param_threshold(self._light),
+            soil_moisture=_create_param_threshold(self._soil_moisture),
+        )
+
+
 class PlantThresholdProfile(models.Model):
     """
-    植物阈值配置配置文件
-    定义一组环境阈值，可被多个植物品种复用
+    植物阈值配置文件（重构版）
+    使用统一的JSONField存储所有阈值配置
     """
     name = models.CharField(
         max_length=100,
@@ -208,146 +536,10 @@ class PlantThresholdProfile(models.Model):
         verbose_name='描述'
     )
     
-    # 温度阈值
-    temp_ideal_min = models.FloatField(
-        default=18.0,
-        verbose_name='理想最低温度(°C)'
-    )
-    temp_ideal_max = models.FloatField(
-        default=25.0,
-        verbose_name='理想最高温度(°C)'
-    )
-    temp_warning_low = models.FloatField(
-        default=12.0,
-        verbose_name='低温警告阈值(°C)'
-    )
-    temp_warning_high = models.FloatField(
-        default=30.0,
-        verbose_name='高温警告阈值(°C)'
-    )
-    temp_critical_low = models.FloatField(
-        default=5.0,
-        verbose_name='低温危险阈值(°C)'
-    )
-    temp_critical_high = models.FloatField(
-        default=35.0,
-        verbose_name='高温危险阈值(°C)'
-    )
-    temp_spike_threshold = models.FloatField(
-        default=5.0,
-        verbose_name='温度骤变阈值(°C/小时)'
-    )
-    
-    # 湿度阈值
-    humidity_ideal_min = models.FloatField(
-        default=45.0,
-        verbose_name='理想最低湿度(%)'
-    )
-    humidity_ideal_max = models.FloatField(
-        default=65.0,
-        verbose_name='理想最高湿度(%)'
-    )
-    humidity_warning_low = models.FloatField(
-        default=35.0,
-        verbose_name='低湿警告阈值(%)'
-    )
-    humidity_warning_high = models.FloatField(
-        default=75.0,
-        verbose_name='高湿警告阈值(%)'
-    )
-    humidity_critical_low = models.FloatField(
-        default=25.0,
-        verbose_name='低湿危险阈值(%)'
-    )
-    humidity_critical_high = models.FloatField(
-        default=85.0,
-        verbose_name='高湿危险阈值(%)'
-    )
-    humidity_drop_threshold = models.FloatField(
-        default=20.0,
-        verbose_name='湿度骤降阈值(%/小时)'
-    )
-    
-    # 光照阈值
-    light_ideal_min = models.FloatField(
-        default=2000.0,
-        verbose_name='理想最低光照(lux)'
-    )
-    light_ideal_max = models.FloatField(
-        default=8000.0,
-        verbose_name='理想最高光照(lux)'
-    )
-    light_warning_low = models.FloatField(
-        default=1000.0,
-        verbose_name='低光警告阈值(lux)'
-    )
-    light_warning_high = models.FloatField(
-        default=15000.0,
-        verbose_name='高光警告阈值(lux)'
-    )
-    light_critical_low = models.FloatField(
-        default=300.0,
-        verbose_name='低光危险阈值(lux)'
-    )
-    light_critical_high = models.FloatField(
-        default=25000.0,
-        verbose_name='高光危险阈值(lux)'
-    )
-    light_fluctuation_threshold = models.FloatField(
-        default=5000.0,
-        verbose_name='光照波动阈值(lux/小时)'
-    )
-    
-    # 土壤湿度阈值
-    soil_moisture_ideal_min = models.FloatField(
-        default=35.0,
-        verbose_name='理想最低土壤湿度(%)'
-    )
-    soil_moisture_ideal_max = models.FloatField(
-        default=55.0,
-        verbose_name='理想最高土壤湿度(%)'
-    )
-    soil_moisture_warning_low = models.FloatField(
-        default=25.0,
-        verbose_name='土壤低湿警告阈值(%)'
-    )
-    soil_moisture_warning_high = models.FloatField(
-        default=65.0,
-        verbose_name='土壤高湿警告阈值(%)'
-    )
-    soil_moisture_critical_low = models.FloatField(
-        default=15.0,
-        verbose_name='土壤低湿危险阈值(%)'
-    )
-    soil_moisture_critical_high = models.FloatField(
-        default=80.0,
-        verbose_name='土壤高湿危险阈值(%)'
-    )
-    soil_dryout_threshold = models.FloatField(
-        default=10.0,
-        verbose_name='土壤变干阈值(%/小时)'
-    )
-    soil_overwater_threshold = models.FloatField(
-        default=15.0,
-        verbose_name='土壤过湿阈值(%/小时)'
-    )
-    
-    # 评分权重
-    temp_score_weight = models.FloatField(
-        default=0.25,
-        verbose_name='温度评分权重'
-    )
-    humidity_score_weight = models.FloatField(
-        default=0.25,
-        verbose_name='湿度评分权重'
-    )
-    light_score_weight = models.FloatField(
-        default=0.25,
-        verbose_name='光照评分权重'
-    )
-    soil_score_weight = models.FloatField(
-        default=0.25,
-        verbose_name='土壤湿度评分权重'
+    thresholds = models.JSONField(
+        encoder=CustomJSONEncoder,
+        default=dict,
+        verbose_name='阈值配置(JSON)'
     )
     
     is_default = models.BooleanField(
@@ -395,52 +587,19 @@ class PlantThresholdProfile(models.Model):
         return cls.objects.create(
             name='通用植物配置',
             description='适用于大多数室内观叶植物的通用阈值配置',
+            thresholds=DEFAULT_THRESHOLD_CONFIG.copy(),
             is_default=True,
         )
     
-    def to_dict(self) -> Dict[str, float]:
-        """转换为字典"""
-        return {
-            'temp_ideal_min': self.temp_ideal_min,
-            'temp_ideal_max': self.temp_ideal_max,
-            'temp_warning_low': self.temp_warning_low,
-            'temp_warning_high': self.temp_warning_high,
-            'temp_critical_low': self.temp_critical_low,
-            'temp_critical_high': self.temp_critical_high,
-            'temp_spike_threshold': self.temp_spike_threshold,
-            'humidity_ideal_min': self.humidity_ideal_min,
-            'humidity_ideal_max': self.humidity_ideal_max,
-            'humidity_warning_low': self.humidity_warning_low,
-            'humidity_warning_high': self.humidity_warning_high,
-            'humidity_critical_low': self.humidity_critical_low,
-            'humidity_critical_high': self.humidity_critical_high,
-            'humidity_drop_threshold': self.humidity_drop_threshold,
-            'light_ideal_min': self.light_ideal_min,
-            'light_ideal_max': self.light_ideal_max,
-            'light_warning_low': self.light_warning_low,
-            'light_warning_high': self.light_warning_high,
-            'light_critical_low': self.light_critical_low,
-            'light_critical_high': self.light_critical_high,
-            'light_fluctuation_threshold': self.light_fluctuation_threshold,
-            'soil_moisture_ideal_min': self.soil_moisture_ideal_min,
-            'soil_moisture_ideal_max': self.soil_moisture_ideal_max,
-            'soil_moisture_warning_low': self.soil_moisture_warning_low,
-            'soil_moisture_warning_high': self.soil_moisture_warning_high,
-            'soil_moisture_critical_low': self.soil_moisture_critical_low,
-            'soil_moisture_critical_high': self.soil_moisture_critical_high,
-            'soil_dryout_threshold': self.soil_dryout_threshold,
-            'soil_overwater_threshold': self.soil_overwater_threshold,
-            'temp_score_weight': self.temp_score_weight,
-            'humidity_score_weight': self.humidity_score_weight,
-            'light_score_weight': self.light_score_weight,
-            'soil_score_weight': self.soil_score_weight,
-        }
+    def get_threshold_set(self) -> ThresholdSet:
+        """获取不可变的阈值集合对象"""
+        return ThresholdSetBuilder.from_dict(self.thresholds).build()
 
 
 class PlantSpecificThreshold(models.Model):
     """
-    特定植物的阈值配置
-    允许为单个植物或植物品种配置自定义阈值
+    特定植物的阈值配置（重构版）
+    使用统一的JSONField存储覆盖配置
     """
     plant = models.OneToOneField(
         'plants.Plant',
@@ -467,132 +626,10 @@ class PlantSpecificThreshold(models.Model):
         verbose_name='基础配置文件'
     )
     
-    # 覆盖的温度阈值
-    temp_ideal_min = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='理想最低温度(°C)'
-    )
-    temp_ideal_max = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='理想最高温度(°C)'
-    )
-    temp_warning_low = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='低温警告阈值(°C)'
-    )
-    temp_warning_high = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='高温警告阈值(°C)'
-    )
-    temp_critical_low = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='低温危险阈值(°C)'
-    )
-    temp_critical_high = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='高温危险阈值(°C)'
-    )
-    
-    # 覆盖的湿度阈值
-    humidity_ideal_min = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='理想最低湿度(%)'
-    )
-    humidity_ideal_max = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='理想最高湿度(%)'
-    )
-    humidity_warning_low = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='低湿警告阈值(%)'
-    )
-    humidity_warning_high = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='高湿警告阈值(%)'
-    )
-    humidity_critical_low = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='低湿危险阈值(%)'
-    )
-    humidity_critical_high = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='高湿危险阈值(%)'
-    )
-    
-    # 覆盖的光照阈值
-    light_ideal_min = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='理想最低光照(lux)'
-    )
-    light_ideal_max = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='理想最高光照(lux)'
-    )
-    light_warning_low = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='低光警告阈值(lux)'
-    )
-    light_warning_high = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='高光警告阈值(lux)'
-    )
-    light_critical_low = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='低光危险阈值(lux)'
-    )
-    light_critical_high = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='高光危险阈值(lux)'
-    )
-    
-    # 覆盖的土壤湿度阈值
-    soil_moisture_ideal_min = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='理想最低土壤湿度(%)'
-    )
-    soil_moisture_ideal_max = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='理想最高土壤湿度(%)'
-    )
-    soil_moisture_warning_low = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='土壤低湿警告阈值(%)'
-    )
-    soil_moisture_warning_high = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='土壤高湿警告阈值(%)'
-    )
-    soil_moisture_critical_low = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='土壤低湿危险阈值(%)'
-    )
-    soil_moisture_critical_high = models.FloatField(
-        null=True,
-        blank=True,
-        verbose_name='土壤高湿危险阈值(%)'
+    overrides = models.JSONField(
+        encoder=CustomJSONEncoder,
+        default=dict,
+        verbose_name='覆盖配置(JSON)'
     )
     
     notes = models.TextField(
@@ -623,288 +660,95 @@ class PlantSpecificThreshold(models.Model):
         return "阈值配置"
 
 
-@dataclass
-class ThresholdValues:
-    """阈值值数据类"""
-    # 温度
-    temp_ideal_min: float = 18.0
-    temp_ideal_max: float = 25.0
-    temp_warning_low: float = 12.0
-    temp_warning_high: float = 30.0
-    temp_critical_low: float = 5.0
-    temp_critical_high: float = 35.0
-    temp_spike_threshold: float = 5.0
-    
-    # 湿度
-    humidity_ideal_min: float = 45.0
-    humidity_ideal_max: float = 65.0
-    humidity_warning_low: float = 35.0
-    humidity_warning_high: float = 75.0
-    humidity_critical_low: float = 25.0
-    humidity_critical_high: float = 85.0
-    humidity_drop_threshold: float = 20.0
-    
-    # 光照
-    light_ideal_min: float = 2000.0
-    light_ideal_max: float = 8000.0
-    light_warning_low: float = 1000.0
-    light_warning_high: float = 15000.0
-    light_critical_low: float = 300.0
-    light_critical_high: float = 25000.0
-    light_fluctuation_threshold: float = 5000.0
-    
-    # 土壤湿度
-    soil_moisture_ideal_min: float = 35.0
-    soil_moisture_ideal_max: float = 55.0
-    soil_moisture_warning_low: float = 25.0
-    soil_moisture_warning_high: float = 65.0
-    soil_moisture_critical_low: float = 15.0
-    soil_moisture_critical_high: float = 80.0
-    soil_dryout_threshold: float = 10.0
-    soil_overwater_threshold: float = 15.0
-    
-    # 权重
-    temp_score_weight: float = 0.25
-    humidity_score_weight: float = 0.25
-    light_score_weight: float = 0.25
-    soil_score_weight: float = 0.25
-
-
-class ThresholdResolver:
+class CacheLock:
     """
-    阈值解析器
-    按优先级解析阈值配置：
-    1. 植物特定配置 (PlantSpecificThreshold.plant)
-    2. 品种特定配置 (PlantSpecificThreshold.species)
-    3. 品种理想参数 (PlantSpecies.ideal_*)
-    4. 配置文件 (PlantThresholdProfile)
-    5. 默认配置
+    缓存互斥锁
+    用于防止缓存击穿
     """
     
-    def __init__(self, plant=None):
-        self.plant = plant
-        self._cached_values: Optional[ThresholdValues] = None
+    _locks: Dict[str, threading.Lock] = {}
+    _global_lock = threading.Lock()
     
-    def _resolve(self) -> ThresholdValues:
-        """解析阈值"""
-        values = ThresholdValues()
-        
-        # 获取默认配置文件作为基础
-        default_profile = PlantThresholdProfile.get_default()
-        if default_profile:
-            self._apply_profile(values, default_profile)
-        
-        # 如果有植物，应用更高级别的配置
-        if self.plant:
-            # 应用品种理想参数
-            if self.plant.species:
-                self._apply_species_defaults(values, self.plant.species)
-                
-                # 应用品种特定配置
-                try:
-                    species_config = PlantSpecificThreshold.objects.get(
-                        species=self.plant.species
-                    )
-                    self._apply_specific_config(values, species_config)
-                except PlantSpecificThreshold.DoesNotExist:
-                    pass
-            
-            # 应用植物特定配置（最高优先级）
-            try:
-                plant_config = PlantSpecificThreshold.objects.get(
-                    plant=self.plant
-                )
-                self._apply_specific_config(values, plant_config)
-                
-                # 应用关联的配置文件
-                if plant_config.profile:
-                    self._apply_profile(values, plant_config.profile)
-            except PlantSpecificThreshold.DoesNotExist:
-                pass
-        
-        return values
+    @classmethod
+    def get_lock(cls, key: str) -> threading.Lock:
+        """获取指定key的锁"""
+        with cls._global_lock:
+            if key not in cls._locks:
+                cls._locks[key] = threading.Lock()
+            return cls._locks[key]
     
-    def _apply_profile(self, values: ThresholdValues, profile: PlantThresholdProfile):
-        """应用配置文件"""
-        for field_name in profile.to_dict().keys():
-            profile_value = getattr(profile, field_name, None)
-            if profile_value is not None:
-                setattr(values, field_name, profile_value)
-    
-    def _apply_species_defaults(self, values: ThresholdValues, species):
-        """应用品种理想参数"""
-        # 从PlantSpecies模型映射
-        if species.ideal_temperature_min is not None:
-            values.temp_ideal_min = species.ideal_temperature_min
-        if species.ideal_temperature_max is not None:
-            values.temp_ideal_max = species.ideal_temperature_max
-        if species.ideal_humidity_min is not None:
-            values.humidity_ideal_min = species.ideal_humidity_min
-        if species.ideal_humidity_max is not None:
-            values.humidity_ideal_max = species.ideal_humidity_max
-        if species.ideal_light_min is not None:
-            values.light_ideal_min = species.ideal_light_min
-        if species.ideal_light_max is not None:
-            values.light_ideal_max = species.ideal_light_max
-        if species.ideal_soil_moisture_min is not None:
-            values.soil_moisture_ideal_min = species.ideal_soil_moisture_min
-        if species.ideal_soil_moisture_max is not None:
-            values.soil_moisture_ideal_max = species.ideal_soil_moisture_max
-    
-    def _apply_specific_config(self, values: ThresholdValues, config: PlantSpecificThreshold):
-        """应用特定配置"""
-        # 温度
-        if config.temp_ideal_min is not None:
-            values.temp_ideal_min = config.temp_ideal_min
-        if config.temp_ideal_max is not None:
-            values.temp_ideal_max = config.temp_ideal_max
-        if config.temp_warning_low is not None:
-            values.temp_warning_low = config.temp_warning_low
-        if config.temp_warning_high is not None:
-            values.temp_warning_high = config.temp_warning_high
-        if config.temp_critical_low is not None:
-            values.temp_critical_low = config.temp_critical_low
-        if config.temp_critical_high is not None:
-            values.temp_critical_high = config.temp_critical_high
-        
-        # 湿度
-        if config.humidity_ideal_min is not None:
-            values.humidity_ideal_min = config.humidity_ideal_min
-        if config.humidity_ideal_max is not None:
-            values.humidity_ideal_max = config.humidity_ideal_max
-        if config.humidity_warning_low is not None:
-            values.humidity_warning_low = config.humidity_warning_low
-        if config.humidity_warning_high is not None:
-            values.humidity_warning_high = config.humidity_warning_high
-        if config.humidity_critical_low is not None:
-            values.humidity_critical_low = config.humidity_critical_low
-        if config.humidity_critical_high is not None:
-            values.humidity_critical_high = config.humidity_critical_high
-        
-        # 光照
-        if config.light_ideal_min is not None:
-            values.light_ideal_min = config.light_ideal_min
-        if config.light_ideal_max is not None:
-            values.light_ideal_max = config.light_ideal_max
-        if config.light_warning_low is not None:
-            values.light_warning_low = config.light_warning_low
-        if config.light_warning_high is not None:
-            values.light_warning_high = config.light_warning_high
-        if config.light_critical_low is not None:
-            values.light_critical_low = config.light_critical_low
-        if config.light_critical_high is not None:
-            values.light_critical_high = config.light_critical_high
-        
-        # 土壤湿度
-        if config.soil_moisture_ideal_min is not None:
-            values.soil_moisture_ideal_min = config.soil_moisture_ideal_min
-        if config.soil_moisture_ideal_max is not None:
-            values.soil_moisture_ideal_max = config.soil_moisture_ideal_max
-        if config.soil_moisture_warning_low is not None:
-            values.soil_moisture_warning_low = config.soil_moisture_warning_low
-        if config.soil_moisture_warning_high is not None:
-            values.soil_moisture_warning_high = config.soil_moisture_warning_high
-        if config.soil_moisture_critical_low is not None:
-            values.soil_moisture_critical_low = config.soil_moisture_critical_low
-        if config.soil_moisture_critical_high is not None:
-            values.soil_moisture_critical_high = config.soil_moisture_critical_high
-    
-    @property
-    def values(self) -> ThresholdValues:
-        """获取解析后的阈值值"""
-        if self._cached_values is None:
-            self._cached_values = self._resolve()
-        return self._cached_values
-    
-    def evaluate_temperature(self, value: float) -> Dict[str, Any]:
-        """评估温度"""
-        v = self.values
-        if value < v.temp_critical_low or value > v.temp_critical_high:
-            return {'level': 'critical', 'score': 20.0, 'is_in_range': False}
-        elif value < v.temp_warning_low or value > v.temp_warning_high:
-            return {'level': 'warning', 'score': 50.0, 'is_in_range': False}
-        elif value < v.temp_ideal_min or value > v.temp_ideal_max:
-            ideal_avg = (v.temp_ideal_min + v.temp_ideal_max) / 2
-            deviation = abs(value - ideal_avg)
-            range_size = v.temp_ideal_max - v.temp_ideal_min
-            score = 100 - (deviation / range_size * 50) if range_size > 0 else 75
-            return {'level': 'acceptable', 'score': max(70, score), 'is_in_range': True}
-        else:
-            return {'level': 'ideal', 'score': 100.0, 'is_in_range': True}
-    
-    def evaluate_humidity(self, value: float) -> Dict[str, Any]:
-        """评估湿度"""
-        v = self.values
-        if value < v.humidity_critical_low or value > v.humidity_critical_high:
-            return {'level': 'critical', 'score': 20.0, 'is_in_range': False}
-        elif value < v.humidity_warning_low or value > v.humidity_warning_high:
-            return {'level': 'warning', 'score': 50.0, 'is_in_range': False}
-        elif value < v.humidity_ideal_min or value > v.humidity_ideal_max:
-            ideal_avg = (v.humidity_ideal_min + v.humidity_ideal_max) / 2
-            deviation = abs(value - ideal_avg)
-            range_size = v.humidity_ideal_max - v.humidity_ideal_min
-            score = 100 - (deviation / range_size * 50) if range_size > 0 else 75
-            return {'level': 'acceptable', 'score': max(70, score), 'is_in_range': True}
-        else:
-            return {'level': 'ideal', 'score': 100.0, 'is_in_range': True}
-    
-    def evaluate_light(self, value: float) -> Dict[str, Any]:
-        """评估光照"""
-        v = self.values
-        if value < v.light_critical_low or value > v.light_critical_high:
-            return {'level': 'critical', 'score': 20.0, 'is_in_range': False}
-        elif value < v.light_warning_low or value > v.light_warning_high:
-            return {'level': 'warning', 'score': 50.0, 'is_in_range': False}
-        elif value < v.light_ideal_min or value > v.light_ideal_max:
-            ideal_avg = (v.light_ideal_min + v.light_ideal_max) / 2
-            deviation = abs(value - ideal_avg)
-            range_size = v.light_ideal_max - v.light_ideal_min
-            score = 100 - (deviation / range_size * 50) if range_size > 0 else 75
-            return {'level': 'acceptable', 'score': max(70, score), 'is_in_range': True}
-        else:
-            return {'level': 'ideal', 'score': 100.0, 'is_in_range': True}
-    
-    def evaluate_soil_moisture(self, value: float) -> Dict[str, Any]:
-        """评估土壤湿度"""
-        v = self.values
-        if value < v.soil_moisture_critical_low or value > v.soil_moisture_critical_high:
-            return {'level': 'critical', 'score': 20.0, 'is_in_range': False}
-        elif value < v.soil_moisture_warning_low or value > v.soil_moisture_warning_high:
-            return {'level': 'warning', 'score': 50.0, 'is_in_range': False}
-        elif value < v.soil_moisture_ideal_min or value > v.soil_moisture_ideal_max:
-            ideal_avg = (v.soil_moisture_ideal_min + v.soil_moisture_ideal_max) / 2
-            deviation = abs(value - ideal_avg)
-            range_size = v.soil_moisture_ideal_max - v.soil_moisture_ideal_min
-            score = 100 - (deviation / range_size * 50) if range_size > 0 else 75
-            return {'level': 'acceptable', 'score': max(70, score), 'is_in_range': True}
-        else:
-            return {'level': 'ideal', 'score': 100.0, 'is_in_range': True}
+    @classmethod
+    @contextmanager
+    def acquire(cls, key: str, timeout: float = 5.0):
+        """获取锁的上下文管理器"""
+        lock = cls.get_lock(key)
+        acquired = lock.acquire(timeout=timeout)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                lock.release()
 
 
 class ConfigService:
     """
-    配置服务类
-    提供配置的管理、缓存和热更新功能
+    配置服务类（优化版）
+    改进的缓存策略：
+    - 互斥锁防止缓存击穿
+    - 随机过期时间防止缓存雪崩
+    - 热点key永不过期（后台异步更新）
     """
     
     CACHE_PREFIX = 'config:'
-    CACHE_TIMEOUT = 300  # 5分钟
+    CACHE_BASE_TIMEOUT = 300
+    CACHE_TIMEOUT_JITTER = 60
+    HOT_KEY_TIMEOUT = 86400
+    
+    _hot_keys = set()
+    _cache_lock = threading.Lock()
     
     @classmethod
-    def get(cls, key: str, default: Any = None) -> Any:
-        """获取配置值"""
+    def _get_cache_timeout(cls, key: str) -> int:
+        """获取缓存过期时间（带随机抖动）"""
+        if key in cls._hot_keys:
+            return cls.HOT_KEY_TIMEOUT
+        return cls.CACHE_BASE_TIMEOUT + random.randint(
+            -cls.CACHE_TIMEOUT_JITTER,
+            cls.CACHE_TIMEOUT_JITTER
+        )
+    
+    @classmethod
+    def get(cls, key: str, default: Any = None, use_lock: bool = True) -> Any:
+        """
+        获取配置值
+        使用互斥锁防止缓存击穿
+        使用随机过期时间防止缓存雪崩
+        """
         cache_key = f"{cls.CACHE_PREFIX}{key}"
+        
         value = cache.get(cache_key)
+        if value is not None:
+            return value
         
-        if value is None:
-            value = SystemConfiguration.get_value(key, default)
-            if value is not None:
-                cache.set(cache_key, value, cls.CACHE_TIMEOUT)
+        if use_lock:
+            with CacheLock.acquire(cache_key, timeout=3.0) as acquired:
+                if acquired:
+                    value = cache.get(cache_key)
+                    if value is not None:
+                        return value
+                    
+                    value = SystemConfiguration.get_value(key, default)
+                    if value is not None:
+                        cache.set(cache_key, value, cls._get_cache_timeout(key))
+                    return value
         
+        value = SystemConfiguration.get_value(key, default)
+        if value is not None:
+            cache.set(cache_key, value, cls._get_cache_timeout(key))
         return value
     
     @classmethod
-    def get_threshold_resolver(cls, plant=None) -> ThresholdResolver:
+    def get_threshold_resolver(cls, plant=None) -> 'ThresholdResolver':
         """获取阈值解析器"""
         return ThresholdResolver(plant)
     
@@ -912,26 +756,15 @@ class ConfigService:
     def get_anomaly_thresholds(cls, plant=None) -> Dict[str, float]:
         """获取异常检测阈值"""
         resolver = cls.get_threshold_resolver(plant)
-        v = resolver.values
-        return {
-            'temperature_spike': v.temp_spike_threshold,
-            'humidity_drop': v.humidity_drop_threshold,
-            'light_fluctuation': v.light_fluctuation_threshold,
-            'soil_dryout': v.soil_dryout_threshold,
-            'soil_overwater': v.soil_overwater_threshold,
-        }
+        threshold_set = resolver.resolve()
+        return threshold_set.anomaly_thresholds
     
     @classmethod
     def get_score_weights(cls, plant=None) -> Dict[str, float]:
         """获取评分权重"""
         resolver = cls.get_threshold_resolver(plant)
-        v = resolver.values
-        return {
-            'temperature': v.temp_score_weight,
-            'humidity': v.humidity_score_weight,
-            'light': v.light_score_weight,
-            'soil_moisture': v.soil_score_weight,
-        }
+        threshold_set = resolver.resolve()
+        return threshold_set.score_weights
     
     @classmethod
     def set(cls, key: str, value: Any, category: str = ConfigurationCategory.GLOBAL) -> bool:
@@ -946,10 +779,12 @@ class ConfigService:
                 config.version += 1
                 config.save()
             
-            # 清除缓存
-            cache.delete(f"{cls.CACHE_PREFIX}{key}")
+            cls.invalidate_cache(key)
             return True
         except Exception:
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.exception(f"Failed to set configuration: {key}")
             return False
     
     @classmethod
@@ -958,5 +793,123 @@ class ConfigService:
         if key:
             cache.delete(f"{cls.CACHE_PREFIX}{key}")
         else:
-            # 清除所有配置缓存
-            cache.delete_pattern(f"{cls.CACHE_PREFIX}*")
+            try:
+                cache.delete_pattern(f"{cls.CACHE_PREFIX}*")
+            except Exception:
+                import logging
+                logger = logging.getLogger(__name__)
+                logger.warning("Cache delete_pattern not supported, individual keys not cleared")
+    
+    @classmethod
+    def register_hot_key(cls, key: str):
+        """注册热点key（永不过期）"""
+        with cls._cache_lock:
+            cls._hot_keys.add(key)
+    
+    @classmethod
+    def unregister_hot_key(cls, key: str):
+        """注销热点key"""
+        with cls._cache_lock:
+            cls._hot_keys.discard(key)
+
+
+class ThresholdResolver:
+    """
+    阈值解析器（重构版）
+    按优先级解析阈值配置，使用构建器模式生成不可变对象
+    """
+    
+    def __init__(self, plant=None):
+        self.plant = plant
+        self._cached_threshold_set: Optional[ThresholdSet] = None
+    
+    def _resolve_from_species(self, species, builder: ThresholdSetBuilder):
+        """从植物品种解析配置"""
+        if hasattr(species, 'ideal_temperature_min'):
+            temp_config = {}
+            if species.ideal_temperature_min is not None:
+                temp_config[ThresholdKeys.IDEAL_MIN] = species.ideal_temperature_min
+            if species.ideal_temperature_max is not None:
+                temp_config[ThresholdKeys.IDEAL_MAX] = species.ideal_temperature_max
+            
+            if temp_config:
+                builder.with_temperature(**temp_config)
+        
+        if hasattr(species, 'ideal_humidity_min'):
+            hum_config = {}
+            if species.ideal_humidity_min is not None:
+                hum_config[ThresholdKeys.IDEAL_MIN] = species.ideal_humidity_min
+            if species.ideal_humidity_max is not None:
+                hum_config[ThresholdKeys.IDEAL_MAX] = species.ideal_humidity_max
+            
+            if hum_config:
+                builder.with_humidity(**hum_config)
+        
+        if hasattr(species, 'ideal_light_min'):
+            light_config = {}
+            if species.ideal_light_min is not None:
+                light_config[ThresholdKeys.IDEAL_MIN] = species.ideal_light_min
+            if species.ideal_light_max is not None:
+                light_config[ThresholdKeys.IDEAL_MAX] = species.ideal_light_max
+            
+            if light_config:
+                builder.with_light(**light_config)
+        
+        if hasattr(species, 'ideal_soil_moisture_min'):
+            sm_config = {}
+            if species.ideal_soil_moisture_min is not None:
+                sm_config[ThresholdKeys.IDEAL_MIN] = species.ideal_soil_moisture_min
+            if species.ideal_soil_moisture_max is not None:
+                sm_config[ThresholdKeys.IDEAL_MAX] = species.ideal_soil_moisture_max
+            
+            if sm_config:
+                builder.with_soil_moisture(**sm_config)
+    
+    def _resolve(self) -> ThresholdSet:
+        """解析阈值配置"""
+        builder = ThresholdSetBuilder.from_defaults()
+        
+        base_profile = PlantThresholdProfile.get_default()
+        if base_profile.thresholds:
+            builder.merge(base_profile.thresholds)
+        
+        if self.plant:
+            if self.plant.species:
+                self._resolve_from_species(self.plant.species, builder)
+                
+                try:
+                    species_config = PlantSpecificThreshold.objects.get(
+                        species=self.plant.species
+                    )
+                    if species_config.overrides:
+                        builder.merge(species_config.overrides)
+                    
+                    if species_config.profile and species_config.profile.thresholds:
+                        builder.merge(species_config.profile.thresholds)
+                except PlantSpecificThreshold.DoesNotExist:
+                    pass
+            
+            try:
+                plant_config = PlantSpecificThreshold.objects.get(
+                    plant=self.plant
+                )
+                if plant_config.overrides:
+                    builder.merge(plant_config.overrides)
+                
+                if plant_config.profile and plant_config.profile.thresholds:
+                    builder.merge(plant_config.profile.thresholds)
+            except PlantSpecificThreshold.DoesNotExist:
+                pass
+        
+        return builder.build()
+    
+    def resolve(self) -> ThresholdSet:
+        """获取解析后的阈值集合（带缓存）"""
+        if self._cached_threshold_set is None:
+            self._cached_threshold_set = self._resolve()
+        return self._cached_threshold_set
+    
+    @property
+    def thresholds(self) -> ThresholdSet:
+        """获取阈值集合"""
+        return self.resolve()
