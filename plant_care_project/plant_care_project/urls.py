@@ -22,6 +22,7 @@ from . import views
 
 urlpatterns = [
     path('admin/', admin.site.urls),
+    path('api/core/', include('core.urls', namespace='core')),
     path('accounts/', include('accounts.urls', namespace='accounts')),
     path('plants/', include('plants.urls', namespace='plants')),
     path('sensors/', include('sensors.urls', namespace='sensors')),
