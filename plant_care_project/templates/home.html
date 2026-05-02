@@ -1,0 +1,249 @@
+{% extends 'base.html' %}
+
+{% block title %}智能植物养护社区 - 首页{% endblock %}
+
+{% block content %}
+<!-- 英雄区域 -->
+<div class="jumbotron bg-white text-center rounded-lg shadow-sm mt-4">
+    <div class="row align-items-center">
+        <div class="col-md-6">
+            <h1 class="display-4 text-success mb-4">
+                <i class="fas fa-seedling mr-2"></i>
+                智能植物养护社区
+            </h1>
+            <p class="lead text-muted mb-4">
+                融合AI技术与物联网，为您的植物提供智能养护服务。
+                实时监测环境参数，预测植物健康，推送个性化养护建议。
+            </p>
+            <div class="row justify-content-center">
+                {% if user.is_authenticated %}
+                <div class="col-auto">
+                    <a href="{% url 'dashboard' %}" class="btn btn-success btn-lg px-5">
+                        <i class="fas fa-tachometer-alt mr-2"></i>
+                        进入仪表盘
+                    </a>
+                </div>
+                {% else %}
+                <div class="col-auto">
+                    <a href="{% url 'accounts:register' %}" class="btn btn-success btn-lg px-5">
+                        <i class="fas fa-user-plus mr-2"></i>
+                        立即注册
+                    </a>
+                </div>
+                <div class="col-auto">
+                    <a href="{% url 'accounts:login' %}" class="btn btn-outline-success btn-lg px-5">
+                        <i class="fas fa-sign-in-alt mr-2"></i>
+                        登录账户
+                    </a>
+                </div>
+                {% endif %}
+            </div>
+        </div>
+        <div class="col-md-6">
+            <img src="https://trae-api-cn.mchost.guru/api/ide/v1/text_to_image?prompt=Smart%20plant%20care%20system%20with%20sensors%20monitoring%20green%20plants%20in%20a%20modern%20home%20garden%20with%20digital%20dashboard%20showing%20environment%20data&image_size=landscape_4_3" 
+                 alt="智能植物养护" 
+                 class="img-fluid rounded-lg shadow"
+                 style="max-height: 400px;">
+        </div>
+    </div>
+</div>
+
+<!-- 功能特点 -->
+<div class="row mt-5 mb-5">
+    <div class="col-12 text-center mb-4">
+        <h2 class="text-success">
+            <i class="fas fa-star mr-2"></i>核心功能
+        </h2>
+        <p class="text-muted">强大的功能模块，为您的植物提供全方位养护</p>
+    </div>
+    
+    <div class="col-md-4 mb-4">
+        <div class="card h-100 text-center p-4">
+            <div class="mb-3">
+                <i class="fas fa-microchip text-success" style="font-size: 3em;"></i>
+            </div>
+            <h4 class="text-success">物联网传感器</h4>
+            <p class="text-muted">
+                实时监测温度、湿度、光照、土壤湿度等环境参数，
+                模拟真实物联网数据流，为AI分析提供数据支撑。
+            </p>
+        </div>
+    </div>
+    
+    <div class="col-md-4 mb-4">
+        <div class="card h-100 text-center p-4">
+            <div class="mb-3">
+                <i class="fas fa-brain text-success" style="font-size: 3em;"></i>
+            </div>
+            <h4 class="text-success">AI智能预测</h4>
+            <p class="text-muted">
+                基于Scikit-learn构建轻量级回归模型，
+                精准预测植物健康状态，提前预警潜在问题。
+            </p>
+        </div>
+    </div>
+    
+    <div class="col-md-4 mb-4">
+        <div class="card h-100 text-center p-4">
+            <div class="mb-3">
+                <i class="fas fa-chart-line text-success" style="font-size: 3em;"></i>
+            </div>
+            <h4 class="text-success">数据可视化</h4>
+            <p class="text-muted">
+                直观展示环境参数趋势图、健康预测曲线、生长记录图表，
+                让您一目了然地了解植物状态。
+            </p>
+        </div>
+    </div>
+    
+    <div class="col-md-4 mb-4">
+        <div class="card h-100 text-center p-4">
+            <div class="mb-3">
+                <i class="fas fa-lightbulb text-success" style="font-size: 3em;"></i>
+            </div>
+            <h4 class="text-success">个性化建议</h4>
+            <p class="text-muted">
+                根据植物品种、当前环境和健康状态，
+                推送个性化的浇水、施肥、光照调整建议。
+            </p>
+        </div>
+    </div>
+    
+    <div class="col-md-4 mb-4">
+        <div class="card h-100 text-center p-4">
+            <div class="mb-3">
+                <i class="fas fa-heartbeat text-success" style="font-size: 3em;"></i>
+            </div>
+            <h4 class="text-success">植物诊所</h4>
+            <p class="text-muted">
+                创新的AI辅助诊断功能，用户可共享异常数据，
+                获取AI诊断建议和专家意见，形成互助生态。
+            </p>
+        </div>
+    </div>
+    
+    <div class="col-md-4 mb-4">
+        <div class="card h-100 text-center p-4">
+            <div class="mb-3">
+                <i class="fas fa-users text-success" style="font-size: 3em;"></i>
+            </div>
+            <h4 class="text-success">社区互动</h4>
+            <p class="text-muted">
+                经验分享、问题求助、异常警报，
+                与其他植物爱好者交流养护心得，获取社区帮助。
+            </p>
+        </div>
+    </div>
+</div>
+
+<!-- 技术栈 -->
+<div class="row mt-5 mb-5">
+    <div class="col-12 text-center mb-4">
+        <h2 class="text-success">
+            <i class="fas fa-code mr-2"></i>技术栈
+        </h2>
+        <p class="text-muted">采用成熟可靠的技术方案</p>
+    </div>
+    
+    <div class="col-md-12">
+        <div class="card p-5">
+            <div class="row text-center">
+                <div class="col-md-3 mb-3">
+                    <div class="p-3">
+                        <i class="fab fa-python text-primary" style="font-size: 4em;"></i>
+                        <h5 class="mt-2">Python 3.9</h5>
+                        <p class="text-muted small">核心开发语言</p>
+                    </div>
+                </div>
+                <div class="col-md-3 mb-3">
+                    <div class="p-3">
+                        <i class="fas fa-leaf text-success" style="font-size: 4em;"></i>
+                        <h5 class="mt-2">Django 4.2</h5>
+                        <p class="text-muted small">Web框架</p>
+                    </div>
+                </div>
+                <div class="col-md-3 mb-3">
+                    <div class="p-3">
+                        <i class="fas fa-chart-bar text-info" style="font-size: 4em;"></i>
+                        <h5 class="mt-2">Scikit-learn</h5>
+                        <p class="text-muted small">机器学习库</p>
+                    </div>
+                </div>
+                <div class="col-md-3 mb-3">
+                    <div class="p-3">
+                        <i class="fas fa-chart-pie text-warning" style="font-size: 4em;"></i>
+                        <h5 class="mt-2">Chart.js</h5>
+                        <p class="text-muted small">图表可视化</p>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="row text-center mt-3">
+                <div class="col-md-3 mb-3">
+                    <div class="p-3">
+                        <i class="fas fa-table text-dark" style="font-size: 4em;"></i>
+                        <h5 class="mt-2">Pandas & NumPy</h5>
+                        <p class="text-muted small">数据处理</p>
+                    </div>
+                </div>
+                <div class="col-md-3 mb-3">
+                    <div class="p-3">
+                        <i class="fab fa-bootstrap text-primary" style="font-size: 4em;"></i>
+                        <h5 class="mt-2">Bootstrap 4</h5>
+                        <p class="text-muted small">前端框架</p>
+                    </div>
+                </div>
+                <div class="col-md-3 mb-3">
+                    <div class="p-3">
+                        <i class="fas fa-database text-secondary" style="font-size: 4em;"></i>
+                        <h5 class="mt-2">SQLite</h5>
+                        <p class="text-muted small">数据库</p>
+                    </div>
+                </div>
+                <div class="col-md-3 mb-3">
+                    <div class="p-3">
+                        <i class="fab fa-js-square text-warning" style="font-size: 4em;"></i>
+                        <h5 class="mt-2">JavaScript</h5>
+                        <p class="text-muted small">前端交互</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 统计数据 -->
+<div class="row mt-5 mb-5">
+    <div class="col-12 text-center mb-4">
+        <h2 class="text-success">
+            <i class="fas fa-chart-pie mr-2"></i>系统概览
+        </h2>
+    </div>
+    
+    <div class="col-md-3">
+        <div class="card text-center p-4">
+            <div class="metric-value text-success">10+</div>
+            <div class="metric-label">功能模块</div>
+        </div>
+    </div>
+    <div class="col-md-3">
+        <div class="card text-center p-4">
+            <div class="metric-value text-success">50+</div>
+            <div class="metric-label">数据模型</div>
+        </div>
+    </div>
+    <div class="col-md-3">
+        <div class="card text-center p-4">
+            <div class="metric-value text-success">100+</div>
+            <div class="metric-label">API接口</div>
+        </div>
+    </div>
+    <div class="col-md-3">
+        <div class="card text-center p-4">
+            <div class="metric-value text-success">∞</div>
+            <div class="metric-label">植物养护可能</div>
+        </div>
+    </div>
+</div>
+
+{% endblock %}
